@@ -129,7 +129,7 @@ pub(crate) const FEE_RATE: u64 = 7;
 pub(crate) const UTXO_SIZE_SAT: u32 = 32000;
 pub(crate) const MIN_CHANNEL_CONFIRMATIONS: u8 = 6;
 const RGB_TRANSFER_CHAN_EXPIRATION_SECS: u64 = 86400;
-// a refused sweep is not retried before this delay, as the same consignment would be refused again
+// a failed sweep is not retried before this delay, as the same consignment would be refused again
 const REFUSED_SWEEP_RETRY_DELAY: Duration = Duration::from_secs(600);
 const VANILLA_SYNC_LOOKBACK: u32 = 20;
 
@@ -607,8 +607,10 @@ pub(crate) struct RgbOutputSpender {
     fs_store: Arc<FilesystemStore>,
     chain_filter: Option<Arc<dyn Filter + Send + Sync>>,
     txes: Arc<Mutex<OutputSpenderTxes>>,
-    // descriptor sets whose sweep consignment was refused, with the time of the refusal
+    // descriptor sets whose sweep failed, with the time of the failure
     refused: Mutex<HashMap<u64, Instant>>,
+    // descriptor sets whose abandoned sweep witness could not be archived yet
+    unarchived: Mutex<HashMap<u64, String>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1797,8 +1799,17 @@ impl RgbOutputSpender {
         }
         if let Some(refused_at) = self.refused.lock().unwrap().get(&descriptors_key) {
             if refused_at.elapsed() < REFUSED_SWEEP_RETRY_DELAY {
-                return Err(s!("the sweep of these outputs was recently refused"));
+                return Err(s!("the sweep of these outputs recently failed"));
             }
+        }
+        let unarchived_txid = self
+            .unarchived
+            .lock()
+            .unwrap()
+            .get(&descriptors_key)
+            .cloned();
+        if let Some(txid) = unarchived_txid {
+            self.archive_abandoned_sweep(descriptors_key, &txid)?;
         }
 
         let mut vout = 0;
@@ -1934,17 +1945,14 @@ impl RgbOutputSpender {
         let spending_tx = self
             .sign_and_hand_over_sweep(descriptors, psbt, consignments, secp_ctx)
             .inspect_err(|e| {
-                if let Err(e) = self.rgb_wallet_wrapper.upsert_witness(
-                    RgbTxid::from_str(&spending_txid).unwrap(),
-                    WitnessOrd::Archived,
-                ) {
-                    tracing::error!("cannot archive the abandoned sweep {spending_txid}: {e}");
+                self.refused
+                    .lock()
+                    .unwrap()
+                    .insert(descriptors_key, Instant::now());
+                if let Err(e) = self.archive_abandoned_sweep(descriptors_key, &spending_txid) {
+                    tracing::error!("{e}");
                 }
                 if let SweepError::Refused(_) = e {
-                    self.refused
-                        .lock()
-                        .unwrap()
-                        .insert(descriptors_key, Instant::now());
                     // the colored outputs may have already been swept, possibly before a
                     // restart: have the chain source report that spend to the sweeper
                     if let Some(filter) = &self.chain_filter {
@@ -1962,6 +1970,28 @@ impl RgbOutputSpender {
             .map_err(|e| format!("cannot persist output spender txes: {e}"))?;
 
         Ok(spending_tx)
+    }
+
+    // Until it is archived, the abandoned witness keeps the swept allocations tied to it.
+    fn archive_abandoned_sweep(&self, descriptors_key: u64, txid: &str) -> Result<(), String> {
+        let mut unarchived = self.unarchived.lock().unwrap();
+        match self
+            .rgb_wallet_wrapper
+            .upsert_witness(RgbTxid::from_str(txid).unwrap(), WitnessOrd::Archived)
+        {
+            Ok(()) => {
+                unarchived.remove(&descriptors_key);
+                Ok(())
+            }
+            Err(e) => {
+                unarchived.insert(descriptors_key, txid.to_string());
+                self.refused
+                    .lock()
+                    .unwrap()
+                    .insert(descriptors_key, Instant::now());
+                Err(format!("cannot archive the abandoned sweep {txid}: {e}"))
+            }
+        }
     }
 
     // Commitment and closing transactions are consumed as ignored witnesses. Only the closing one
@@ -2453,6 +2483,7 @@ pub(crate) async fn start_ldk(
         chain_filter: chain_filter.clone(),
         txes,
         refused: Mutex::new(HashMap::new()),
+        unarchived: Mutex::new(HashMap::new()),
     });
     // `sweeper_best_block` is only used by the block-sync restart path.
     #[cfg_attr(not(feature = "block-sync"), allow(unused_variables))]
