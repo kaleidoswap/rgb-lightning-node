@@ -1,7 +1,7 @@
+use aead_stream::{DecryptorBE32, EncryptorBE32};
 use amplify::s;
-use chacha20poly1305::aead::{generic_array::GenericArray, stream};
-use rand::{distributions::Alphanumeric, Rng};
-use scrypt::password_hash::Salt;
+use base64::{engine::general_purpose::STANDARD_NO_PAD as BASE64_NO_PAD, Engine};
+use rand::{distr::Alphanumeric, RngExt};
 use tempfile::TempDir;
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
@@ -52,13 +52,13 @@ pub(crate) fn do_backup(
     }
     let tmp_base_path = get_parent_path(backup_file)?;
     let files = get_backup_paths(&tmp_base_path)?;
-    let salt: String = rand::thread_rng()
+    let salt: String = rand::rng()
         .sample_iter(&Alphanumeric)
         .take(BACKUP_SALT_LENGTH)
         .map(char::from)
         .collect();
     tracing::debug!("using generated salt: {}", &salt);
-    let nonce: String = rand::thread_rng()
+    let nonce: String = rand::rng()
         .sample_iter(&Alphanumeric)
         .take(BACKUP_NONCE_LENGTH)
         .map(char::from)
@@ -221,7 +221,11 @@ fn unzip(zip_path: &PathBuf, path_out: &Path) -> Result<(), APIError> {
             Some(path) => path_out.join(path),
             None => continue,
         };
-        if file.name().ends_with('/') {
+        let is_dir = file
+            .name()
+            .map_err(|e| APIError::Unexpected(format!("Failed to get file name: {e}")))?
+            .ends_with('/');
+        if is_dir {
             tracing::debug!("creating directory {i} as {}", outpath.display());
             create_dir_all(&outpath)?;
         } else {
@@ -250,13 +254,11 @@ fn get_cypher_secrets(
     nonce_str: &str,
 ) -> Result<CypherSecrets, APIError> {
     // derive the key from the password, hashing it with scrypt and the provided salt
-    let salt = Salt::from_b64(salt_str)
-        .map_err(|e| APIError::Unexpected(format!("Failed to create salt: {e}")))?;
-    let mut salt_buf = [0u8; Salt::MAX_LENGTH];
-    let salt_bytes = salt
-        .decode_b64(&mut salt_buf)
+    // the salt is stored as unpadded standard base64
+    let salt_bytes = BASE64_NO_PAD
+        .decode(salt_str)
         .map_err(|e| APIError::Unexpected(format!("Failed to decode salt: {e}")))?;
-    let key = derive_key(password, salt_bytes, KdfParams::BACKUP_V1)?;
+    let key = derive_key(password, &salt_bytes, KdfParams::BACKUP_V1)?;
 
     // get nonce from provided str
     let nonce_bytes = nonce_str.as_bytes();
@@ -281,8 +283,7 @@ fn encrypt_file(
 
     // setup
     let aead = aead_from_key(&cypher_secrets.key);
-    let nonce = GenericArray::from_slice(&cypher_secrets.nonce);
-    let mut stream_encryptor = stream::EncryptorBE32::from_aead(aead, nonce);
+    let mut stream_encryptor = EncryptorBE32::from_aead(aead, &cypher_secrets.nonce.into());
     let mut buffer = [0u8; BACKUP_BUFFER_LEN_ENCRYPT];
     let mut source_file = File::open(path_cleartext)?;
     let mut destination_file = File::create(path_encrypted)?;
@@ -321,8 +322,7 @@ fn decrypt_file(
 
     // setup
     let aead = aead_from_key(&cypher_secrets.key);
-    let nonce = GenericArray::from_slice(&cypher_secrets.nonce);
-    let mut stream_decryptor = stream::DecryptorBE32::from_aead(aead, nonce);
+    let mut stream_decryptor = DecryptorBE32::from_aead(aead, &cypher_secrets.nonce.into());
     let mut buffer = [0u8; BACKUP_BUFFER_LEN_DECRYPT];
     let mut source_file = File::open(path_encrypted)?;
     let mut destination_file = File::create(path_cleartext)?;
@@ -347,4 +347,45 @@ fn decrypt_file(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::hashes::{sha256, Hash};
+
+    use super::*;
+
+    #[test]
+    fn backup_encryption_format_is_stable() {
+        // known answer computed with the format as first released: a change in the salt
+        // decoding, the key derivation, the cipher or the stream construction would leave
+        // existing backups unrestorable
+        const CIPHERTEXT_SHA256: &str =
+            "45b5c022de54685367144f034e1f4598a1f3d3e6e7e70d7c95414738c78925d4";
+        const PASSWORD: &str = "password123";
+        const SALT: &str = "abcdefghijklmnopqrstuvwxyzABCDEF";
+        const NONCE: &str = "0123456789ABCDEFGHI";
+        assert_eq!(SALT.len(), BACKUP_SALT_LENGTH);
+        assert_eq!(NONCE.len(), BACKUP_NONCE_LENGTH);
+
+        // two full chunks plus a partial last one
+        let plaintext: Vec<u8> = (0..BACKUP_BUFFER_LEN_ENCRYPT * 2 + 10)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let cleartext_path = dir.path().join("cleartext");
+        let encrypted_path = dir.path().join("encrypted");
+        let decrypted_path = dir.path().join("decrypted");
+        write(&cleartext_path, &plaintext).unwrap();
+
+        encrypt_file(&cleartext_path, &encrypted_path, PASSWORD, SALT, NONCE).unwrap();
+        let ciphertext = std::fs::read(&encrypted_path).unwrap();
+        assert_eq!(
+            sha256::Hash::hash(&ciphertext).to_string(),
+            CIPHERTEXT_SHA256
+        );
+
+        decrypt_file(&encrypted_path, &decrypted_path, PASSWORD, SALT, NONCE).unwrap();
+        assert_eq!(std::fs::read(&decrypted_path).unwrap(), plaintext);
+    }
 }

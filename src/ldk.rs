@@ -29,8 +29,7 @@ use lightning::onion_message::messenger::{
 };
 use lightning::rgb_utils::{
     get_rgb_channel_info_pending, is_channel_rgb, parse_rgb_payment_info, read_rgb_transfer_info,
-    update_rgb_channel_amount, write_rgb_channel_info, INDEXER_URL_FNAME, STATIC_BLINDING,
-    WALLET_MASTER_FINGERPRINT_FNAME,
+    register_rgb_wallet, update_rgb_channel_amount, write_rgb_channel_info, STATIC_BLINDING,
 };
 use lightning::routing::gossip;
 use lightning::routing::gossip::{NodeId, P2PGossipSync};
@@ -58,7 +57,7 @@ use lightning_dns_resolver::OMDomainResolver;
 use lightning_invoice::PaymentSecret;
 use lightning_net_tokio::SocketDescriptor;
 use lightning_persister::fs_store::FilesystemStore;
-use rand::RngCore;
+use rand::Rng;
 use rgb_lib::{
     bdk_wallet::keys::{bip39::Mnemonic, DerivableKey, ExtendedKey},
     bitcoin::{
@@ -68,19 +67,22 @@ use rgb_lib::{
         ScriptBuf,
     },
     keys::WitnessVersion,
-    utils::{get_account_data, recipient_id_from_script_buf, script_buf_from_recipient_id},
+    no_wallet::{recipient_id_from_script_buf, script_buf_from_recipient_id},
     wallet::{
-        rust_only::{check_indexer_url, AssetColoringInfo, ColoringInfo},
-        DatabaseType, OnlineOptions, Recipient, SinglesigKeys, Wallet as RgbLibWallet, WalletData,
-        WitnessData,
+        check_indexer_url,
+        rust_only::{load_fascia, AssetColoringInfo, ColoringInfo},
+        utils::get_account_data,
+        BitcoindAuth, DatabaseType, EvmChain as RgbLibEvmChain, IndexerConfig, IndexerProtocol,
+        OnlineOptions, Recipient, SinglesigKeys, Wallet as RgbLibWallet, WalletData, WitnessData,
     },
-    AssetSchema, Assignment, BitcoinNetwork, ConsignmentExt, ContractId, Error as RgbLibError,
-    Fascia, FileContent, RgbTransfer, RgbTxid, TransferStatus, WitnessOrd,
+    AssetSchema, Assignment, BitcoinNetwork, ConsignmentExt, ContractId, Encryption,
+    Error as RgbLibError, FileContent, RgbTransfer, RgbTxid, TransferStatus, WitnessOrd,
 };
 use rgbstd::vm::WitnessPos;
 use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
 use std::fs;
+use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufReader;
 use std::net::ToSocketAddrs;
@@ -97,7 +99,7 @@ use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use tokio::runtime::Handle;
 use tokio::sync::watch::Sender;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::disk::{
     self, FilesystemLogger, CHANNEL_IDS_FNAME, CHANNEL_PEER_DATA, INBOUND_PAYMENTS_FNAME,
@@ -125,6 +127,32 @@ use crate::utils::{
 };
 use crate::FATAL_ERROR;
 
+/// The settings of the RGB wallet of the node, stored in `data_dir`
+pub(crate) fn rgb_wallet_data(data_dir: String, bitcoin_network: BitcoinNetwork) -> WalletData {
+    // IFA and BFA can't be used on mainnet
+    let supported_schemas = if bitcoin_network == BitcoinNetwork::Mainnet {
+        vec![AssetSchema::Nia, AssetSchema::Cfa, AssetSchema::Uda]
+    } else {
+        vec![
+            AssetSchema::Nia,
+            AssetSchema::Cfa,
+            AssetSchema::Uda,
+            AssetSchema::Ifa,
+            AssetSchema::Bfa,
+        ]
+    };
+    WalletData {
+        data_dir,
+        bitcoin_network,
+        database_type: DatabaseType::Sqlite,
+        max_allocations_per_utxo: 1,
+        supported_schemas,
+        allow_reckless_schemas: false,
+        address_reuse_vanilla: false,
+        address_reuse_colored_auto: false,
+    }
+}
+
 pub(crate) const FEE_RATE: u64 = 7;
 pub(crate) const UTXO_SIZE_SAT: u32 = 32000;
 pub(crate) const MIN_CHANNEL_CONFIRMATIONS: u8 = 6;
@@ -132,6 +160,8 @@ const RGB_TRANSFER_CHAN_EXPIRATION_SECS: u64 = 86400;
 // a failed sweep is not retried before this delay, as the same consignment would be refused again
 const REFUSED_SWEEP_RETRY_DELAY: Duration = Duration::from_secs(600);
 const VANILLA_SYNC_LOOKBACK: u32 = 20;
+/// Grace period for failed witness receive (in seconds)
+const FAILED_WITNESS_RECEIVE_GRACE_SECS: u32 = 7 * 24 * 60 * 60;
 
 // Test-only: while set, the node with this pubkey defers claiming incoming payments; handling of
 // the PaymentClaimable event is suspended until the gate is cleared
@@ -173,6 +203,35 @@ pub(crate) static HELD_PAYMENT_CLAIMABLE_COUNT: AtomicUsize = AtomicUsize::new(0
 #[cfg(test)]
 pub(crate) static FORCE_PUSH_ASSET_AMOUNT_ON_NODE: Mutex<Option<PublicKey>> = Mutex::new(None);
 
+// Test-only: the node with this pubkey sends a junk consignment when funding a vanilla channel
+#[cfg(test)]
+pub(crate) static INJECT_FAKE_CONSIGNMENT_ON_VANILLA_OPEN_ON_NODE: Mutex<Option<PublicKey>> =
+    Mutex::new(None);
+
+// Test-only: the node with this pubkey never funds the colored channels it opens
+#[cfg(test)]
+pub(crate) static LEAVE_COLORED_OPEN_UNFUNDED_ON_NODE: Mutex<Option<PublicKey>> = Mutex::new(None);
+
+// Test-only: the node with this pubkey funds its colored channels with a TX that sends the channel
+// assets, sealed with the static blinding, to its own address at vout 1 and puts the channel
+// funding output at vout 2, with a single unit of the asset
+#[cfg(test)]
+pub(crate) static DIVERT_COLORED_FUNDING_ASSETS_ON_NODE: Mutex<Option<PublicKey>> =
+    Mutex::new(None);
+
+// Test-only: the node with this pubkey, when initiating a colored channel, assigns to the funding
+// output an inflation right instead of the channel asset amount. Used to model a channel initiator
+// crafting a funding consignment that pays the acceptor something unable to fund a channel.
+#[cfg(test)]
+pub(crate) static FORCE_FUNDING_INFLATION_RIGHT_ON_NODE: Mutex<Option<PublicKey>> =
+    Mutex::new(None);
+
+// Test-only: the node with this pubkey, when initiating a colored channel, doesn't send the media
+// of the channel asset. Used to model a channel initiator withholding the media the acceptor needs
+// to accept the funding.
+#[cfg(test)]
+pub(crate) static WITHHOLD_FUNDING_MEDIA_ON_NODE: Mutex<Option<PublicKey>> = Mutex::new(None);
+
 // Test-only: whether the given override targets the node we are running as
 #[cfg(test)]
 pub(crate) fn node_override_matches(
@@ -191,6 +250,37 @@ pub(crate) struct LdkBackgroundServices {
     peer_manager: Arc<PeerManager>,
     bp_exit: Sender<()>,
     background_processor: Option<JoinHandle<Result<(), io::Error>>>,
+    chain_sync: Option<JoinHandle<()>>,
+    background_tasks: BackgroundTasks,
+}
+
+/// The tasks LDK is left with in the background that stopping it aborts, e.g. the ones connecting
+/// to peers: a peer connected after the stop would make LDK operate its channels with nothing
+/// else running anymore, not even the RGB wallet it needs to do so.
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundTasks(Arc<Mutex<JoinSet<()>>>);
+
+impl BackgroundTasks {
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.0.lock().unwrap();
+        // forget the tasks that completed
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(task);
+    }
+
+    /// Abort the tasks and wait for them to be gone
+    async fn shutdown(&self) {
+        let mut tasks = std::mem::take(&mut *self.0.lock().unwrap());
+        tasks.shutdown().await;
+    }
+}
+
+/// What is left to wait for once LDK has been told to stop
+struct StoppingLdk {
+    peer_manager: Arc<PeerManager>,
+    background_processor: Option<JoinHandle<Result<(), io::Error>>>,
+    chain_sync: Option<JoinHandle<()>>,
+    background_tasks: BackgroundTasks,
 }
 
 #[derive(Clone, Debug)]
@@ -564,9 +654,14 @@ pub(crate) type ChannelManager =
     SimpleArcChannelManager<ChainMonitor, DynBroadcaster, DynFeeEstimator, FilesystemLogger>;
 
 impl PeerChannelGate for ChannelManager {
-    fn channel_count_with(&self, peer: &PublicKey) -> usize {
-        // unlike list_channels, this doesn't filter out unfunded channels
-        self.list_channels_with_counterparty(peer).len()
+    fn colored_fundings_with(&self, peer: &PublicKey) -> Vec<ChannelId> {
+        // unlike list_channels, this doesn't filter out unfunded channels. The acceptor learns the
+        // funding outpoint from `funding_created`, which comes after the files
+        self.list_channels_with_counterparty(peer)
+            .iter()
+            .filter(|chan| chan.is_colored && !chan.is_outbound && chan.funding_txo.is_none())
+            .map(|chan| chan.channel_id)
+            .collect()
     }
 
     fn has_channel_funded_by(&self, funding_txid: &str) -> bool {
@@ -814,6 +909,18 @@ async fn handle_ldk_events(
                 &temporary_channel_id,
                 &PathBuf::from(&static_state.ldk_data_dir),
             );
+
+            // Test-only: leave this colored channel unfunded
+            #[cfg(test)]
+            if is_colored
+                && node_override_matches(
+                    &LEAVE_COLORED_OPEN_UNFUNDED_ON_NODE,
+                    unlocked_state.channel_manager.get_our_node_id(),
+                )
+            {
+                return Ok(());
+            }
+
             let (unsigned_psbt, asset_id) = if is_colored {
                 let (rgb_info, _) = get_rgb_channel_info_pending(
                     &temporary_channel_id,
@@ -823,16 +930,26 @@ async fn handle_ldk_events(
                 let channel_rgb_amount = rgb_info.local_rgb_amount + rgb_info.remote_rgb_amount;
                 let asset_id = rgb_info.contract_id.to_string();
                 let assignment = match rgb_info.schema {
-                    AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa => {
+                    AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa | AssetSchema::Bfa => {
                         Assignment::Fungible(channel_rgb_amount)
                     }
                     AssetSchema::Uda => Assignment::NonFungible,
+                };
+                #[cfg(test)]
+                let assignment = if node_override_matches(
+                    &FORCE_FUNDING_INFLATION_RIGHT_ON_NODE,
+                    unlocked_state.channel_manager.get_our_node_id(),
+                ) {
+                    Assignment::InflationRight(channel_rgb_amount)
+                } else {
+                    assignment
                 };
 
                 let recipient_id =
                     recipient_id_from_script_buf(script_buf.clone(), static_state.network);
 
-                let recipient_map = map! {
+                #[allow(unused_mut)]
+                let mut recipient_map = map! {
                     asset_id.clone() => vec![Recipient {
                         recipient_id: recipient_id.clone(),
                         witness_data: Some(WitnessData {
@@ -840,8 +957,66 @@ async fn handle_ldk_events(
                             blinding: Some(STATIC_BLINDING),
                         }),
                         assignment,
-                        transport_endpoints: vec![]
+                        transport_endpoints: vec![],
+                        public_key: None,
+                        encryption: Encryption::Unsupported,
+                        expiration_timestamp: None,
                 }]};
+
+                // Test-only: seal a full channel's worth of assets to our own address at vout 1,
+                // with the static blinding the acceptor validates against, and leave only a token
+                // unit on the real 2-of-2 funding output at vout 2. The acceptor hardcodes
+                // funding_vout = 1, so it reads the assets off this output of ours and accepts the
+                // channel, even though its funding output (vout 2) holds none of them. Pairs with
+                // SKIP_COMMITMENT_COLORING_FOR_DIR, which keeps our own (dishonest) node from
+                // panicking when it colors a commitment spending the near-empty funding output.
+                #[cfg(test)]
+                if node_override_matches(
+                    &DIVERT_COLORED_FUNDING_ASSETS_ON_NODE,
+                    unlocked_state.channel_manager.get_our_node_id(),
+                ) {
+                    let unlocked_state_copy = unlocked_state.clone();
+                    let own_address = tokio::task::spawn_blocking(move || {
+                        unlocked_state_copy.rgb_get_address().unwrap()
+                    })
+                    .await
+                    .unwrap();
+                    let own_script_buf = bitcoin::Address::from_str(&own_address)
+                        .unwrap()
+                        .assume_checked()
+                        .script_pubkey();
+                    recipient_map = map! {
+                        asset_id.clone() => vec![
+                            Recipient {
+                                recipient_id: recipient_id_from_script_buf(
+                                    own_script_buf,
+                                    static_state.network,
+                                ),
+                                witness_data: Some(WitnessData {
+                                    amount_sat: 1000,
+                                    blinding: Some(STATIC_BLINDING),
+                                }),
+                                assignment: Assignment::Fungible(channel_rgb_amount),
+                                transport_endpoints: vec![],
+                                public_key: None,
+                                encryption: Encryption::Unsupported,
+                                expiration_timestamp: None,
+                            },
+                            Recipient {
+                                recipient_id: recipient_id.clone(),
+                                witness_data: Some(WitnessData {
+                                    amount_sat: channel_value_satoshis,
+                                    blinding: None,
+                                }),
+                                assignment: Assignment::Fungible(1),
+                                transport_endpoints: vec![],
+                                public_key: None,
+                                encryption: Encryption::Unsupported,
+                                expiration_timestamp: None,
+                            },
+                        ]
+                    };
+                }
 
                 let unlocked_state_copy = unlocked_state.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -851,10 +1026,14 @@ async fn handle_ldk_events(
                         FEE_RATE,
                         MIN_CHANNEL_CONFIRMATIONS,
                         get_current_timestamp() + RGB_TRANSFER_CHAN_EXPIRATION_SECS,
+                        None,
                         false,
                     )?;
-                    let fascia_str = fs::read_to_string(&res.details.fascia_path).unwrap();
-                    let fascia: Fascia = serde_json::from_str(&fascia_str).unwrap();
+                    let fascia_path = res
+                        .details
+                        .fascia_path
+                        .expect("a send begin that isn't a dry run saves the fascia");
+                    let fascia = load_fascia(Path::new(&fascia_path))?;
                     // the funding is not broadcast until the peer sends funding_signed: keep its
                     // witness out of update_witnesses (which would archive it as not found) until
                     // ChannelPending marks it as tentative
@@ -951,6 +1130,7 @@ async fn handle_ldk_events(
                     .rgb_file_transfer_handler
                     .queue_consignment(
                         counterparty_node_id,
+                        temporary_channel_id,
                         funding_txid_str.clone(),
                         consignment_bytes,
                     )
@@ -969,10 +1149,19 @@ async fn handle_ldk_events(
                     &temporary_channel_id,
                     &PathBuf::from(&static_state.ldk_data_dir),
                 );
+                #[cfg(test)]
+                let withhold_media = node_override_matches(
+                    &WITHHOLD_FUNDING_MEDIA_ON_NODE,
+                    unlocked_state.channel_manager.get_our_node_id(),
+                );
+                #[cfg(not(test))]
+                let withhold_media = false;
                 if rgb_info.counterparty_knows_asset {
                     tracing::info!(
                         "counterparty already knows asset {asset_id}, not sending its media"
                     );
+                } else if withhold_media {
+                    tracing::info!("withholding the media of asset {asset_id}");
                 } else {
                     let unlocked_state_copy = unlocked_state.clone();
                     let medias = match tokio::task::spawn_blocking(move || {
@@ -998,6 +1187,7 @@ async fn handle_ldk_events(
                             .rgb_file_transfer_handler
                             .queue_media(
                                 counterparty_node_id,
+                                temporary_channel_id,
                                 funding_txid_str.clone(),
                                 media.digest,
                                 media_bytes,
@@ -1014,6 +1204,34 @@ async fn handle_ldk_events(
                     }
                 }
 
+                unlocked_state.peer_manager.process_events();
+            }
+
+            // Test-only: send a junk consignment for this vanilla channel. It names a colored
+            // channel we left unfunded to the same peer if there is one, as only those pass the
+            // receiver's gate
+            #[cfg(test)]
+            if !is_colored
+                && node_override_matches(
+                    &INJECT_FAKE_CONSIGNMENT_ON_VANILLA_OPEN_ON_NODE,
+                    unlocked_state.channel_manager.get_our_node_id(),
+                )
+            {
+                let named_channel_id = unlocked_state
+                    .channel_manager
+                    .list_channels_with_counterparty(&counterparty_node_id)
+                    .iter()
+                    .find(|chan| chan.is_colored && chan.is_outbound && chan.funding_txo.is_none())
+                    .map_or(temporary_channel_id, |chan| chan.channel_id);
+                unlocked_state
+                    .rgb_file_transfer_handler
+                    .queue_consignment(
+                        counterparty_node_id,
+                        named_channel_id,
+                        funding_txid_str.clone(),
+                        b"this is not an RGB consignment, it is attacker-controlled junk".to_vec(),
+                    )
+                    .expect("queue junk consignment");
                 unlocked_state.peer_manager.process_events();
             }
 
@@ -1478,11 +1696,18 @@ async fn handle_ldk_events(
                 fs::remove_file(&pending_funding_path).unwrap();
             } else {
                 // acceptor
+                if !is_channel_rgb(&channel_id, &static_state.ldk_data_dir) {
+                    // vanilla channel: nothing validated what a peer may have staged for this
+                    // funding, so it must not be loaded
+                    unlocked_state
+                        .rgb_file_transfer_handler
+                        .discard_staged_funding(&funding_txid);
+                    return Ok(());
+                }
                 let consignment_path = static_state
                     .ldk_data_dir
                     .join(format!("consignment_{funding_txid}"));
                 if !consignment_path.exists() {
-                    // vanilla channel
                     return Ok(());
                 }
                 let consignment =
@@ -1560,6 +1785,11 @@ async fn handle_ldk_events(
                 unlocked_state
                     .rgb_file_transfer_handler
                     .forget_staged_funding(&funding_txid);
+            } else if let Some(counterparty_node_id) = counterparty_node_id {
+                // closed before we learned its funding, so free whatever the peer staged for it
+                unlocked_state
+                    .rgb_file_transfer_handler
+                    .release_stale_stagings(&counterparty_node_id);
             }
 
             // the ChannelClosed event gets fired also after node crashes/restarts, so it's better
@@ -1719,11 +1949,14 @@ async fn handle_ldk_events(
                 .await
         }
         Event::ConnectionNeeded { node_id, addresses } => {
-            tokio::spawn(async move {
+            // the task doesn't get the unlocked state, as it would keep the RGB wallet open for
+            // as long as it tries to connect
+            let peer_manager = Arc::clone(&unlocked_state.peer_manager);
+            unlocked_state.background_tasks.spawn(async move {
                 for address in addresses {
                     if let Ok(sockaddrs) = address.to_socket_addrs() {
                         for addr in sockaddrs {
-                            let pm = Arc::clone(&unlocked_state.peer_manager);
+                            let pm = Arc::clone(&peer_manager);
                             if connect_peer_if_necessary(node_id, addr, pm).await.is_ok() {
                                 return;
                             }
@@ -1867,6 +2100,7 @@ impl RgbOutputSpender {
                         get_current_timestamp() + RGB_TRANSFER_CHAN_EXPIRATION_SECS,
                         vec![],
                         0,
+                        Some(Encryption::Unsupported),
                     )
                     .map_err(|e| format!("cannot get a witness receive script: {e}"))?;
                 let script_pubkey = script_buf_from_recipient_id(receive_data.recipient_id.clone())
@@ -2114,15 +2348,61 @@ pub(crate) async fn start_ldk(
     let network: Network = bitcoin_network.into();
     let ldk_peer_listening_port = static_state.ldk_peer_listening_port;
 
+    // The node announcement data, checked before anything is started (see "Running LDK" below)
+    let mut ldk_announced_listen_addr = Vec::new();
+    for addr in &unlock_request.announce_addresses {
+        match SocketAddress::from_str(addr) {
+            Ok(sa) => {
+                ldk_announced_listen_addr.push(sa);
+            }
+            Err(_) => {
+                return Err(APIError::InvalidAnnounceAddresses(format!(
+                    "failed to parse address '{addr}'"
+                )))
+            }
+        }
+    }
+    let ldk_announced_node_name = match &unlock_request.announce_alias {
+        Some(s) => {
+            if s.len() > 32 {
+                return Err(APIError::InvalidAnnounceAlias(s!(
+                    "cannot be longer than 32 bytes"
+                )));
+            }
+            let mut bytes = [0; 32];
+            bytes[..s.len()].copy_from_slice(s.as_bytes());
+            bytes
+        }
+        None => [0; 32],
+    };
+
     // RGB setup
     let indexer_url = &unlock_request.indexer_url;
-    let indexer_protocol = check_indexer_url(indexer_url, bitcoin_network)?;
+    let bitcoind_auth: Option<BitcoindAuth> =
+        unlock_request.bitcoind_auth.clone().map(|a| a.into());
+    let indexer_protocol = check_indexer_url(indexer_url, bitcoind_auth.as_ref(), bitcoin_network)?;
     tracing::info!(
         "Connected to an indexer with the {} protocol",
         indexer_protocol
     );
-    let storage_dir_path = app_state.static_state.storage_dir_path.clone();
-    fs::write(storage_dir_path.join(INDEXER_URL_FNAME), indexer_url).expect("able to write");
+    let indexer_config = match (indexer_protocol.clone(), bitcoind_auth) {
+        (IndexerProtocol::Bitcoind, Some(auth)) => IndexerConfig::Bitcoind {
+            url: indexer_url.to_string(),
+            auth,
+        },
+        (IndexerProtocol::Electrum, _) => IndexerConfig::Electrum {
+            url: indexer_url.to_string(),
+        },
+        (IndexerProtocol::Esplora, _) => IndexerConfig::Esplora {
+            url: indexer_url.to_string(),
+        },
+        (IndexerProtocol::Bitcoind, None) => unreachable!("bitcoind is only detected with auth"),
+    };
+    let evm_chains: HashMap<u64, RgbLibEvmChain> = unlock_request
+        .evm_chains
+        .iter()
+        .map(|(chain_id, chain)| (*chain_id, chain.clone().into()))
+        .collect();
 
     // Initialize the chain backend for the requested sync mode
     let handle = tokio::runtime::Handle::current();
@@ -2195,9 +2475,14 @@ pub(crate) async fn start_ldk(
             // LDK can sync against a different indexer than the RGB wallet, but when the two
             // match the URL has already been checked above
             let ln_indexer_protocol = if ln_indexer_url == indexer_url {
+                if indexer_protocol == IndexerProtocol::Bitcoind {
+                    return Err(APIError::InvalidIndexer(s!(
+                        "LDK transaction-sync needs an electrum or esplora indexer, not bitcoind"
+                    )));
+                }
                 indexer_protocol.clone()
             } else {
-                check_indexer_url(ln_indexer_url, bitcoin_network)?
+                check_indexer_url(ln_indexer_url, None, bitcoin_network)?
             };
             let indexer_client = Arc::new(
                 IndexerClient::new(
@@ -2397,79 +2682,82 @@ pub(crate) async fn start_ldk(
         mnemonic: Some(mnemonic.to_string()),
         witness_version,
     };
-    let mut rgb_wallet = tokio::task::spawn_blocking(move || {
-        RgbLibWallet::new(
-            WalletData {
-                data_dir,
-                bitcoin_network,
-                database_type: DatabaseType::Sqlite,
-                max_allocations_per_utxo: 1,
-                supported_schemas: vec![
-                    AssetSchema::Nia,
-                    AssetSchema::Cfa,
-                    AssetSchema::Uda,
-                    AssetSchema::Ifa,
-                ],
-            },
-            keys,
-        )
-        .expect("valid rgb-lib wallet")
+    // going online makes blocking requests (e.g. to check the EVM RPC endpoints), so it can't run
+    // in the async context
+    let wallet_data = rgb_wallet_data(data_dir, bitcoin_network);
+    // as rgb-lib does, the EVM chains are ignored (neither checked nor used) if the wallet doesn't
+    // support bridged assets, which are the only ones needing them
+    let evm_chains_used = wallet_data.supported_schemas.contains(&AssetSchema::Bfa);
+    if !evm_chains_used && !evm_chains.is_empty() {
+        tracing::warn!("Ignoring the EVM chains, as bridged assets aren't supported on {network}");
+    }
+    // rgb-lib allows a single open instance of a wallet, so opening it fails if another one is
+    // still around (e.g. another process using the same directory)
+    let funding_ldk_data_dir = ldk_data_dir.clone();
+    let (rgb_wallet, rgb_online) = tokio::task::spawn_blocking(move || {
+        let ldk_data_dir = funding_ldk_data_dir;
+        let mut rgb_wallet = RgbLibWallet::new(wallet_data, keys)?;
+        let online_options = OnlineOptions {
+            indexer_config,
+            skip_consistency_check: false,
+            vanilla_sync_lookback: VANILLA_SYNC_LOOKBACK,
+            failed_witness_receive_grace_secs: FAILED_WITNESS_RECEIVE_GRACE_SECS,
+            proxy_auth_keys: HashMap::new(),
+            evm_chains,
+        };
+        let rgb_online = match rgb_wallet.go_online(online_options.clone()) {
+            // a colored funding broadcast before its bookkeeping completed (e.g. crash while
+            // handling ChannelPending) leaves its inputs spent on-chain but unspent in the rgb-lib DB
+            Err(RgbLibError::Inconsistency { details }) => {
+                let online = rgb_wallet.go_online(OnlineOptions {
+                    skip_consistency_check: true,
+                    ..online_options.clone()
+                })?;
+                for entry in fs::read_dir(&ldk_data_dir)?.flatten() {
+                    let file_name = entry.file_name().to_string_lossy().to_string();
+                    let Some(channel_id) = file_name.strip_prefix("pending_funding_") else {
+                        continue;
+                    };
+                    let channel_id = ChannelId(<[u8; 32]>::from_hex(channel_id).unwrap());
+                    let funding_txid = fs::read_to_string(entry.path())?;
+                    let psbt_path = ldk_data_dir.join(format!("psbt_{funding_txid}"));
+                    if !is_channel_rgb(&channel_id, &ldk_data_dir) || !psbt_path.exists() {
+                        continue;
+                    }
+                    let psbt_str = fs::read_to_string(psbt_path)?;
+                    let psbt = Psbt::from_str(&psbt_str).unwrap();
+                    if psbt
+                        .unsigned_tx
+                        .input
+                        .iter()
+                        .any(|i| details.contains(&format!("\"{}\"", i.previous_output)))
+                    {
+                        tracing::warn!("Completing interrupted funding of channel {channel_id}");
+                        rgb_wallet.upsert_witness(
+                            RgbTxid::from_str(&funding_txid).unwrap(),
+                            WitnessOrd::Tentative,
+                        )?;
+                        rgb_wallet.send_end_db_update_only(online, psbt_str)?;
+                    }
+                }
+                rgb_wallet.go_online(online_options)?
+            }
+            res => res?,
+        };
+        Ok::<_, APIError>((rgb_wallet, rgb_online))
     })
     .await
-    .unwrap();
-    let online_options = |skip_consistency_check| OnlineOptions {
-        indexer_url: indexer_url.to_string(),
-        skip_consistency_check,
-        vanilla_sync_lookback: VANILLA_SYNC_LOOKBACK,
-    };
-    let rgb_online = match rgb_wallet.go_online(online_options(false)) {
-        // a colored funding broadcast before its bookkeeping completed (e.g. crash while handling
-        // ChannelPending) leaves its inputs spent on-chain but unspent in the rgb-lib DB
-        Err(RgbLibError::Inconsistency { details }) => {
-            let online = rgb_wallet.go_online(online_options(true))?;
-            for entry in fs::read_dir(&ldk_data_dir)?.flatten() {
-                let file_name = entry.file_name().to_string_lossy().to_string();
-                let Some(channel_id) = file_name.strip_prefix("pending_funding_") else {
-                    continue;
-                };
-                let channel_id = ChannelId(<[u8; 32]>::from_hex(channel_id).unwrap());
-                let funding_txid = fs::read_to_string(entry.path())?;
-                let psbt_path = ldk_data_dir.join(format!("psbt_{funding_txid}"));
-                if !is_channel_rgb(&channel_id, &ldk_data_dir) || !psbt_path.exists() {
-                    continue;
-                }
-                let psbt_str = fs::read_to_string(psbt_path)?;
-                let psbt = Psbt::from_str(&psbt_str).unwrap();
-                if psbt
-                    .unsigned_tx
-                    .input
-                    .iter()
-                    .any(|i| details.contains(&format!("\"{}\"", i.previous_output)))
-                {
-                    tracing::warn!("Completing interrupted funding of channel {channel_id}");
-                    rgb_wallet.upsert_witness(
-                        RgbTxid::from_str(&funding_txid).unwrap(),
-                        WitnessOrd::Tentative,
-                    )?;
-                    rgb_wallet.send_end_db_update_only(online, psbt_str)?;
-                }
-            }
-            rgb_wallet.go_online(online_options(false))?
-        }
-        res => res?,
-    };
-    fs::write(
-        static_state
-            .storage_dir_path
-            .join(WALLET_MASTER_FINGERPRINT_FNAME),
-        master_fingerprint.to_string(),
-    )
-    .expect("able to write");
+    .unwrap()?;
 
     let rgb_wallet_wrapper = Arc::new(RgbLibWalletWrapper::new(
         Arc::new(Mutex::new(rgb_wallet)),
         rgb_online,
     ));
+    // rgb-lib allows a single open instance of a wallet, so LDK uses this one, which it needs from
+    // here on (nothing makes LDK operate a channel before) and until LDK is stopped. LDK needs it
+    // while holding its own locks, so the wallet lock must never be held while calling LDK (the
+    // wrapper only holds it for the duration of each wallet call)
+    register_rgb_wallet(&ldk_data_dir_path, &rgb_wallet_wrapper.wallet, rgb_online);
 
     // Initialize the OutputSweeper.
     let txes = Arc::new(Mutex::new(disk::read_output_spender_txes(
@@ -2658,7 +2946,7 @@ pub(crate) async fn start_ldk(
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    rand::thread_rng().fill_bytes(&mut ephemeral_bytes);
+    rand::rng().fill_bytes(&mut ephemeral_bytes);
     let max_aggregated_media_size_per_channel_mb =
         static_state.max_aggregated_media_size_per_channel_mb as usize * 1024 * 1024;
     let rgb_file_transfer_handler: Arc<RgbFileTransferHandler> =
@@ -2708,36 +2996,16 @@ pub(crate) async fn start_ldk(
     gossip_sync.add_utxo_lookup(Some(utxo_lookup));
 
     // ## Running LDK
-    // Initialize networking
+    // Nothing must return an error from here on: the tasks spawned below would be left running,
+    // with what they hold (e.g. the RGB wallet, which then couldn't be opened by the next unlock,
+    // or the peer port)
 
-    let peer_manager_connection_handler = peer_manager.clone();
-    let listening_port = ldk_peer_listening_port;
     let stop_processing = Arc::new(AtomicBool::new(false));
-    let stop_listen = Arc::clone(&stop_processing);
-    tokio::spawn(async move {
-        let listener = tokio::net::TcpListener::bind(format!("[::]:{listening_port}"))
-            .await
-            .expect("Failed to bind to listen port - is something else already listening on it?");
-        loop {
-            let peer_mgr = peer_manager_connection_handler.clone();
-            let tcp_stream = listener.accept().await.unwrap().0;
-            if stop_listen.load(Ordering::Acquire) {
-                return;
-            }
-            tokio::spawn(async move {
-                lightning_net_tokio::setup_inbound(
-                    peer_mgr.clone(),
-                    tcp_stream.into_std().unwrap(),
-                )
-                .await;
-            });
-        }
-    });
 
     // Connect and Disconnect Blocks
     let output_sweeper: Arc<OutputSweeper> = Arc::new(output_sweeper);
     let stop_listen = Arc::clone(&stop_processing);
-    match backend {
+    let chain_sync = match backend {
         #[cfg(feature = "block-sync")]
         ChainBackend::BlockSync { client, .. } => {
             let channel_manager_listener = channel_manager.clone();
@@ -2763,7 +3031,7 @@ pub(crate) async fn start_ldk(
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-            });
+            })
         }
         #[cfg(feature = "transaction-sync")]
         ChainBackend::TransactionSync { tx_sync, .. } => {
@@ -2786,9 +3054,33 @@ pub(crate) async fn start_ldk(
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
+            })
+        }
+    };
+
+    // Initialize networking
+    let peer_manager_connection_handler = peer_manager.clone();
+    let listening_port = ldk_peer_listening_port;
+    let stop_listen = Arc::clone(&stop_processing);
+    tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::bind(format!("[::]:{listening_port}"))
+            .await
+            .expect("Failed to bind to listen port - is something else already listening on it?");
+        loop {
+            let peer_mgr = peer_manager_connection_handler.clone();
+            let tcp_stream = listener.accept().await.unwrap().0;
+            if stop_listen.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::spawn(async move {
+                lightning_net_tokio::setup_inbound(
+                    peer_mgr.clone(),
+                    tcp_stream.into_std().unwrap(),
+                )
+                .await;
             });
         }
-    }
+    });
 
     let inbound_payments = Arc::new(Mutex::new(disk::read_inbound_payment_info(
         &ldk_data_dir.join(INBOUND_PAYMENTS_FNAME),
@@ -2838,6 +3130,7 @@ pub(crate) async fn start_ldk(
         router: Arc::clone(&router),
         output_sweeper: Arc::clone(&output_sweeper),
         channel_ids_map,
+        background_tasks: BackgroundTasks::default(),
     });
 
     let recent_payments_payment_ids = channel_manager
@@ -2913,7 +3206,7 @@ pub(crate) async fn start_ldk(
     let connect_pm = Arc::clone(&peer_manager);
     let peer_data_path = ldk_data_dir.join(CHANNEL_PEER_DATA);
     let stop_connect = Arc::clone(&stop_processing);
-    tokio::spawn(async move {
+    unlocked_state.background_tasks.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -2946,35 +3239,6 @@ pub(crate) async fn start_ldk(
         }
     });
 
-    // Regularly broadcast our node_announcement. This is only required (or possible) if we have
-    // some public channels.
-    let mut ldk_announced_listen_addr = Vec::new();
-    for addr in unlock_request.announce_addresses {
-        match SocketAddress::from_str(&addr) {
-            Ok(sa) => {
-                ldk_announced_listen_addr.push(sa);
-            }
-            Err(_) => {
-                return Err(APIError::InvalidAnnounceAddresses(format!(
-                    "failed to parse address '{addr}'"
-                )))
-            }
-        }
-    }
-    let ldk_announced_node_name = match unlock_request.announce_alias {
-        Some(s) => {
-            if s.len() > 32 {
-                return Err(APIError::InvalidAnnounceAlias(s!(
-                    "cannot be longer than 32 bytes"
-                )));
-            }
-            let mut bytes = [0; 32];
-            bytes[..s.len()].copy_from_slice(s.as_bytes());
-            bytes
-        }
-        None => [0; 32],
-    };
-
     // cleanup the buffers of RGB file transfers a peer started and never finished
     let sweep_handler = Arc::clone(&rgb_file_transfer_handler);
     let stop_sweep = Arc::clone(&stop_processing);
@@ -2990,9 +3254,11 @@ pub(crate) async fn start_ldk(
         }
     });
 
+    // Regularly broadcast our node_announcement. This is only required (or possible) if we have
+    // some public channels.
     let peer_man = Arc::clone(&peer_manager);
     let chan_man = Arc::clone(&channel_manager);
-    tokio::spawn(async move {
+    unlocked_state.background_tasks.spawn(async move {
         // First wait a minute until we have some peers and maybe have opened a channel.
         tokio::time::sleep(Duration::from_secs(60)).await;
         // Then, update our announcement once an hour to keep it fresh but avoid unnecessary churn
@@ -3026,13 +3292,15 @@ pub(crate) async fn start_ldk(
             peer_manager: peer_manager.clone(),
             bp_exit,
             background_processor: Some(background_processor),
+            chain_sync: Some(chain_sync),
+            background_tasks: unlocked_state.background_tasks.clone(),
         },
         unlocked_state,
     ))
 }
 
 impl AppState {
-    fn stop_ldk(&self) -> Option<JoinHandle<Result<(), io::Error>>> {
+    fn stop_ldk(&self) -> Option<StoppingLdk> {
         let mut ldk_background_services = self.get_ldk_background_services();
 
         if ldk_background_services.is_none() {
@@ -3053,26 +3321,39 @@ impl AppState {
         // Stop the background processor. Its `bp_exit` receiver lives inside the
         // `process_events_async` future, so nothing to signal if the background processor is
         // already gone. Also, send can find no receiver during a panic (racy).
-        if !ldk_background_services.bp_exit.is_closed() {
+        let background_processor = if !ldk_background_services.bp_exit.is_closed() {
             let _ = ldk_background_services.bp_exit.send(());
             ldk_background_services.background_processor.take()
         } else {
             None
-        }
+        };
+
+        Some(StoppingLdk {
+            peer_manager: ldk_background_services.peer_manager.clone(),
+            background_processor,
+            chain_sync: ldk_background_services.chain_sync.take(),
+            background_tasks: ldk_background_services.background_tasks.clone(),
+        })
     }
 }
 
 pub(crate) async fn stop_ldk(app_state: Arc<AppState>) {
     tracing::info!("Stopping LDK");
 
-    if let Some(join_handle) = app_state.stop_ldk() {
-        // this runs while shutting down, possibly because the background processor itself died,
-        // so its outcome is reported instead of unwrapped
-        match join_handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::error!("Background processor returned an error: {e}"),
-            Err(e) => tracing::error!("Background processor task did not complete: {e}"),
+    let mut stopping = app_state.stop_ldk();
+
+    if let Some(stopping) = &mut stopping {
+        if let Some(join_handle) = stopping.background_processor.take() {
+            // this runs while shutting down, possibly because the background processor itself
+            // died, so its outcome is reported instead of unwrapped
+            match join_handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::error!("Background processor returned an error: {e}"),
+                Err(e) => tracing::error!("Background processor task did not complete: {e}"),
+            }
         }
+        // the background processor was the last one starting these (when handling events)
+        stopping.background_tasks.shutdown().await;
     }
 
     // connect to the peer port so it can be released
@@ -3092,5 +3373,73 @@ pub(crate) async fn stop_ldk(app_state: Arc<AppState>) {
         }
     }
 
+    if let Some(stopping) = stopping {
+        // the chain sync is left to complete the round it's in (it can't be aborted while it
+        // calls LDK): it holds the RGB wallet, which is closed only once the task is gone
+        if let Some(join_handle) = stopping.chain_sync {
+            if let Err(e) = join_handle.await {
+                tracing::error!("Chain sync task did not complete: {e}");
+            }
+        }
+        // nothing is left that can connect to a peer, so no peer can be connected after this,
+        // which also disconnects the ones that got connected while stopping
+        stopping.peer_manager.disconnect_all_peers();
+    }
+
     tracing::info!("Stopped LDK");
+}
+
+#[cfg(test)]
+mod tests {
+    use rgb_lib::keys::generate_keys;
+    use rgb_lib::wallet::RgbWalletOpsOffline;
+
+    use super::*;
+
+    fn new_rgb_wallet(
+        test_name: &str,
+        bitcoin_network: BitcoinNetwork,
+    ) -> Result<RgbLibWallet, RgbLibError> {
+        let data_dir = PathBuf::from(format!("tmp/rgb_wallet_data/{test_name}"));
+        let _ = fs::remove_dir_all(&data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+        let keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
+        RgbLibWallet::new(
+            rgb_wallet_data(data_dir.to_string_lossy().to_string(), bitcoin_network),
+            SinglesigKeys {
+                account_xpub_vanilla: keys.account_xpub_vanilla,
+                account_xpub_colored: keys.account_xpub_colored,
+                vanilla_keychain: None,
+                master_fingerprint: keys.master_fingerprint,
+                mnemonic: Some(keys.mnemonic),
+                witness_version: keys.witness_version,
+            },
+        )
+    }
+
+    // IFA and BFA can't be used on mainnet, so a mainnet node must not have its wallet support
+    // them (allow_reckless_schemas stays false), else it can't even create the wallet
+    #[test]
+    fn rgb_wallet_mainnet() {
+        let wallet = new_rgb_wallet("mainnet", BitcoinNetwork::Mainnet).unwrap();
+        assert_eq!(
+            wallet.get_wallet_data().supported_schemas,
+            vec![AssetSchema::Nia, AssetSchema::Cfa, AssetSchema::Uda]
+        );
+    }
+
+    #[test]
+    fn rgb_wallet_regtest() {
+        let wallet = new_rgb_wallet("regtest", BitcoinNetwork::Regtest).unwrap();
+        assert_eq!(
+            wallet.get_wallet_data().supported_schemas,
+            vec![
+                AssetSchema::Nia,
+                AssetSchema::Cfa,
+                AssetSchema::Uda,
+                AssetSchema::Ifa,
+                AssetSchema::Bfa,
+            ]
+        );
+    }
 }

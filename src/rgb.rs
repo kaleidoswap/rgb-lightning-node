@@ -22,11 +22,11 @@ use rgb_lib::{
         AssetCFA, AssetFilter, AssetIFA, AssetNIA, AssetUDA, Assets, Balance, BtcBalance, Media,
         Metadata, Online, OperationResult, ReceiveData, Recipient, RefreshFilter, RefreshResult,
         RefreshedTransfer, RgbWalletOpsOffline, RgbWalletOpsOnline, SendBeginResult, SinglesigKeys,
-        SyncOptions, Transaction as RgbLibTransaction, Transfer, TransportEndpoint, Unspent,
-        Wallet as RgbLibWallet,
+        SyncOptions, Transaction as RgbLibTransaction, Transfer, TransferScope, TransportEndpoint,
+        Unspent, Wallet as RgbLibWallet,
     },
-    AssetSchema, Assignment, BitcoinNetwork, ContractId, Error as RgbLibError, Fascia, RgbTransfer,
-    RgbTxid, WitnessOrd,
+    AssetSchema, Assignment, BitcoinNetwork, ContractId, Encryption, Error as RgbLibError, Fascia,
+    ReceiveAmountPolicy, RgbTransfer, RgbTxid, WitnessOrd,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -47,6 +47,7 @@ impl UnlockedAppState {
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
+        encryption: Option<Encryption>,
     ) -> Result<ReceiveData, RgbLibError> {
         self.rgb_wallet_wrapper.blind_receive(
             asset_id,
@@ -54,6 +55,7 @@ impl UnlockedAppState {
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
+            encryption,
         )
     }
 
@@ -160,12 +162,15 @@ impl UnlockedAppState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rgb_issue_asset_ifa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,
         inflation_amounts: Vec<u64>,
         reject_list_url: Option<String>,
+        link_right: bool,
+        linked_from_contract: Option<String>,
+        skip_contract_checks: bool,
     ) -> Result<AssetIFA, RgbLibError> {
         self.rgb_wallet_wrapper.issue_asset_ifa(
             ticker,
@@ -174,6 +179,9 @@ impl UnlockedAppState {
             amounts,
             inflation_amounts,
             reject_list_url,
+            link_right,
+            linked_from_contract,
+            skip_contract_checks,
         )
     }
 
@@ -204,6 +212,23 @@ impl UnlockedAppState {
             precision,
             media_file_path,
             attachments_file_paths,
+        )
+    }
+
+    pub(crate) fn rgb_link(
+        &self,
+        asset_id: String,
+        linked_to_contract: String,
+        fee_rate: u64,
+        min_confirmations: u8,
+        skip_contract_checks: bool,
+    ) -> Result<OperationResult, RgbLibError> {
+        self.rgb_wallet_wrapper.link(
+            asset_id,
+            linked_to_contract,
+            fee_rate,
+            min_confirmations,
+            skip_contract_checks,
         )
     }
 
@@ -287,6 +312,7 @@ impl UnlockedAppState {
         fee_rate: u64,
         min_confirmations: u8,
         expiration_timestamp: u64,
+        sender_transport_endpoint: Option<String>,
     ) -> Result<OperationResult, RgbLibError> {
         self.rgb_wallet_wrapper.send(
             recipient_map,
@@ -294,9 +320,11 @@ impl UnlockedAppState {
             fee_rate,
             min_confirmations,
             expiration_timestamp,
+            sender_transport_endpoint,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rgb_send_begin(
         &self,
         recipient_map: HashMap<String, Vec<Recipient>>,
@@ -304,6 +332,7 @@ impl UnlockedAppState {
         fee_rate: u64,
         min_confirmations: u8,
         expiration_timestamp: u64,
+        sender_transport_endpoint: Option<String>,
         dry_run: bool,
     ) -> Result<SendBeginResult, RgbLibError> {
         self.rgb_wallet_wrapper.send_begin(
@@ -312,6 +341,7 @@ impl UnlockedAppState {
             fee_rate,
             min_confirmations,
             expiration_timestamp,
+            sender_transport_endpoint,
             dry_run,
         )
     }
@@ -373,6 +403,7 @@ impl UnlockedAppState {
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
+        encryption: Option<Encryption>,
     ) -> Result<ReceiveData, RgbLibError> {
         self.rgb_wallet_wrapper.witness_receive(
             asset_id,
@@ -380,6 +411,7 @@ impl UnlockedAppState {
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
+            encryption,
         )
     }
 }
@@ -413,13 +445,18 @@ impl RgbLibWalletWrapper {
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
+        encryption: Option<Encryption>,
     ) -> Result<ReceiveData, RgbLibError> {
         self.get_rgb_wallet().blind_receive(
+            Some(self.online),
             asset_id,
             assignment,
+            ReceiveAmountPolicy::Whatever,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
+            encryption,
+            None,
         )
     }
 
@@ -554,12 +591,15 @@ impl RgbLibWalletWrapper {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn issue_asset_ifa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,
         inflation_amounts: Vec<u64>,
         reject_list_url: Option<String>,
+        link_right: bool,
+        linked_from_contract: Option<String>,
+        skip_contract_checks: bool,
     ) -> Result<AssetIFA, RgbLibError> {
         self.get_rgb_wallet().issue_asset_ifa(
             ticker,
@@ -568,6 +608,9 @@ impl RgbLibWalletWrapper {
             amounts,
             inflation_amounts,
             reject_list_url,
+            link_right,
+            linked_from_contract,
+            skip_contract_checks,
         )
     }
 
@@ -601,6 +644,24 @@ impl RgbLibWalletWrapper {
         )
     }
 
+    pub(crate) fn link(
+        &self,
+        asset_id: String,
+        linked_to_contract: String,
+        fee_rate: u64,
+        min_confirmations: u8,
+        skip_contract_checks: bool,
+    ) -> Result<OperationResult, RgbLibError> {
+        self.get_rgb_wallet().link(
+            self.online,
+            asset_id,
+            linked_to_contract,
+            fee_rate,
+            min_confirmations,
+            skip_contract_checks,
+        )
+    }
+
     pub(crate) fn list_assets(
         &self,
         filter_asset_schemas: Vec<AssetSchema>,
@@ -625,7 +686,11 @@ impl RgbLibWalletWrapper {
         asset_filter: AssetFilter,
         txid: Option<String>,
     ) -> Result<Vec<Transfer>, RgbLibError> {
-        self.get_rgb_wallet().list_transfers(asset_filter, txid)
+        let scope = match txid {
+            Some(txid) => TransferScope::Txid(txid),
+            None => TransferScope::All,
+        };
+        self.get_rgb_wallet().list_transfers(asset_filter, scope)
     }
 
     pub(crate) fn list_unspents(
@@ -684,6 +749,7 @@ impl RgbLibWalletWrapper {
         fee_rate: u64,
         min_confirmations: u8,
         expiration_timestamp: u64,
+        sender_transport_endpoint: Option<String>,
     ) -> Result<OperationResult, RgbLibError> {
         self.get_rgb_wallet().send(
             self.online,
@@ -692,9 +758,11 @@ impl RgbLibWalletWrapper {
             fee_rate,
             min_confirmations,
             expiration_timestamp,
+            sender_transport_endpoint,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_begin(
         &self,
         recipient_map: HashMap<String, Vec<Recipient>>,
@@ -702,6 +770,7 @@ impl RgbLibWalletWrapper {
         fee_rate: u64,
         min_confirmations: u8,
         expiration_timestamp: u64,
+        sender_transport_endpoint: Option<String>,
         dry_run: bool,
     ) -> Result<SendBeginResult, RgbLibError> {
         self.get_rgb_wallet().send_begin(
@@ -711,6 +780,7 @@ impl RgbLibWalletWrapper {
             fee_rate,
             min_confirmations,
             expiration_timestamp,
+            sender_transport_endpoint,
             dry_run,
         )
     }
@@ -783,13 +853,19 @@ impl RgbLibWalletWrapper {
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
+        encryption: Option<Encryption>,
     ) -> Result<ReceiveData, RgbLibError> {
         self.get_rgb_wallet().witness_receive(
+            Some(self.online),
             asset_id,
             assignment,
+            ReceiveAmountPolicy::Whatever,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
+            encryption,
+            None,
+            None,
         )
     }
 }
