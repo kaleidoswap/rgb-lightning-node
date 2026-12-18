@@ -7,7 +7,7 @@ use amplify::s;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
-use rand::RngCore;
+use rand::Rng;
 use scrypt::{scrypt, Params as ScryptParams};
 
 use crate::error::APIError;
@@ -79,15 +79,11 @@ impl KdfParams {
         let in_range = log_n <= Self::MAX_LOG_N
             && (1..=Self::MAX_R).contains(&r)
             && (1..=Self::MAX_P).contains(&p);
-        (in_range && ScryptParams::new(log_n, r, p, KEY_LEN).is_ok()).then_some(Self {
-            log_n,
-            r,
-            p,
-        })
+        (in_range && ScryptParams::new(log_n, r, p).is_ok()).then_some(Self { log_n, r, p })
     }
 
     fn to_scrypt(self) -> ScryptParams {
-        ScryptParams::new(self.log_n, self.r, self.p, KEY_LEN).expect("checked work factors")
+        ScryptParams::new(self.log_n, self.r, self.p).expect("checked work factors")
     }
 }
 
@@ -105,7 +101,7 @@ pub(crate) fn derive_key(
 
 // Build an XChaCha20Poly1305 AEAD from a key returned by [`derive_key`].
 pub(crate) fn aead_from_key(key: &[u8; KEY_LEN]) -> XChaCha20Poly1305 {
-    XChaCha20Poly1305::new(Key::from_slice(key))
+    XChaCha20Poly1305::new(&Key::from(*key))
 }
 
 // Data preceding the ciphertext of an encrypted mnemonic.
@@ -164,7 +160,7 @@ impl MnemonicHeader {
 pub(crate) fn encrypt_mnemonic(password: &str, mnemonic: &str) -> Result<String, APIError> {
     let mut salt = [0u8; MNEMONIC_SALT_LEN];
     let mut nonce = [0u8; MNEMONIC_NONCE_LEN];
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce);
 
@@ -190,7 +186,7 @@ fn encrypt_with(
 ) -> Result<String, APIError> {
     let key = derive_key(password, &salt, params)?;
     let ciphertext = aead_from_key(&key)
-        .encrypt(XNonce::from_slice(&nonce), plaintext)
+        .encrypt(&XNonce::from(nonce), plaintext)
         .map_err(|e| APIError::Unexpected(format!("Failed to encrypt mnemonic: {e}")))?;
 
     let mut payload = MnemonicHeader {
@@ -225,7 +221,7 @@ pub(crate) fn decrypt_mnemonic(password: &str, encrypted: &str) -> Result<String
 
     let key = derive_key(password, &header.salt, header.params)?;
     let plaintext = aead_from_key(&key)
-        .decrypt(XNonce::from_slice(&header.nonce), ciphertext)
+        .decrypt(&XNonce::from(header.nonce), ciphertext)
         .map_err(|_| APIError::WrongPassword)?;
 
     String::from_utf8(plaintext).map_err(|_| APIError::CorruptedMnemonic(s!("invalid UTF-8")))
@@ -285,6 +281,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decrypt_mnemonic(PASSWORD, &encrypted).unwrap(), MNEMONIC);
+    }
+
+    #[test]
+    fn encrypted_mnemonic_format_is_stable() {
+        // known answer computed with the format as first released: a change in the key
+        // derivation, the cipher or the payload layout would leave existing mnemonics
+        // undecryptable
+        const ENCRYPTED: &str = "AQoAAAAIAAAAAQcHBwcHBwcHBwcHBwcHBwcJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQlTJ5XSt6Cv/d7no6QUpvKaAGsAX5BDb2S8gefQEbJKJ6imXooOovR0Psro1evh4gxmj8EbDJVb8Z2m/3dj1WVqm8hHANKl53uv/M9/TJhi/6ndWEhLFvTsnn8JKi98lPudJAQuWi2mTJfCisSY";
+        let params = KdfParams {
+            log_n: 10,
+            r: 8,
+            p: 1,
+        };
+        let encrypted = encrypt_with(
+            PASSWORD,
+            params,
+            [7u8; MNEMONIC_SALT_LEN],
+            [9u8; MNEMONIC_NONCE_LEN],
+            MNEMONIC.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(encrypted, ENCRYPTED);
+        assert_eq!(decrypt_mnemonic(PASSWORD, ENCRYPTED).unwrap(), MNEMONIC);
     }
 
     #[test]

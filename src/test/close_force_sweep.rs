@@ -1,7 +1,5 @@
 use super::*;
 
-use lightning::rgb_utils::WALLET_MASTER_FINGERPRINT_FNAME;
-
 const TEST_DIR_BASE: &str = "tmp/close_force_sweep/";
 
 fn sweep_generations(node_test_dir: &str) -> usize {
@@ -12,10 +10,7 @@ fn sweep_generations(node_test_dir: &str) -> usize {
 }
 
 fn rgb_lib_log(node_test_dir: &str) -> String {
-    let fingerprint =
-        std::fs::read_to_string(PathBuf::from(node_test_dir).join(WALLET_MASTER_FINGERPRINT_FNAME))
-            .unwrap();
-    std::fs::read_to_string(PathBuf::from(node_test_dir).join(fingerprint).join("log")).unwrap()
+    rgb_lib_log_lines(node_test_dir).join("\n")
 }
 
 // LDK syncs through the indexer, so the sweeper only learns that its sweep confirmed if it
@@ -31,10 +26,24 @@ async fn close_force_sweep() {
     let ldk_chain_sync = || LdkChainSync::TransactionSync {
         indexer_url: ELECTRUM_URL_REGTEST.to_string(),
     };
-    let (node1_addr, _) =
-        start_node_with(&test_dir_node1, NODE1_PEER_PORT, false, ldk_chain_sync()).await;
-    let (node2_addr, _) =
-        start_node_with(&test_dir_node2, NODE2_PEER_PORT, false, ldk_chain_sync()).await;
+    let (node1_addr, _) = start_node_with(
+        &test_dir_node1,
+        NODE1_PEER_PORT,
+        false,
+        ldk_chain_sync(),
+        ELECTRUM_URL_REGTEST.to_string(),
+        None,
+    )
+    .await;
+    let (node2_addr, _) = start_node_with(
+        &test_dir_node2,
+        NODE2_PEER_PORT,
+        false,
+        ldk_chain_sync(),
+        ELECTRUM_URL_REGTEST.to_string(),
+        None,
+    )
+    .await;
 
     fund_and_create_utxos(node1_addr, None).await;
     fund_and_create_utxos(node2_addr, None).await;
@@ -83,12 +92,12 @@ async fn close_force_sweep() {
     assert!(!rgb_lib_log(&test_dir_node2).contains("Updating witnesses"));
 
     // the swept assets are spendable
-    let recipient_id = rgb_invoice(node2_addr, None, false).await.recipient_id;
+    let invoice = rgb_invoice(node2_addr, None, false).await;
     send_asset(
         node1_addr,
         &asset_id,
         Assignment::Fungible(800),
-        recipient_id,
+        &invoice,
         None,
     )
     .await;
