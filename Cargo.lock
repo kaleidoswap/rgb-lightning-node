@@ -3973,6 +3973,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rgb-lib",
+ "rgb-ops",
  "scrypt",
  "serde",
  "serde_json",
